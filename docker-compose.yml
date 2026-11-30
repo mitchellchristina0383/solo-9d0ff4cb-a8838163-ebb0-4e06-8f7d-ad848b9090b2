@@ -1,0 +1,22 @@
+services:
+  fine-tuning-api:
+    build: .
+    image: local-fine-tuning-api:latest
+    container_name: fine-tuning-api
+    ports:
+      - "8000:8000"
+    environment:
+      # Model topology / optimizer knobs (see app/config.py)
+      FT_INPUT_DIM: "20"
+      FT_HIDDEN_DIM: "16"
+      FT_NUM_CLASSES: "2"
+      FT_LEARNING_RATE: "0.05"
+      FT_MOMENTUM: "0.9"
+      FT_SEED: "42"
+      FT_DATA_DIR: "/data"
+    volumes:
+      - checkpoint-data:/data
+    restart: unless-stopped
+
+volumes:
+  checkpoint-data:
