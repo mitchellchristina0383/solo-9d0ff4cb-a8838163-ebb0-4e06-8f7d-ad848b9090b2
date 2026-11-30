@@ -125,6 +125,20 @@ class TwoLayerClassifier:
             for name in FEATURE_PARAMS:
                 self._apply_one(name, gradients[name])
 
+    def clone(self) -> "TwoLayerClassifier":
+        """Return a deep, independent copy with identical params and velocities."""
+        twin = TwoLayerClassifier(
+            input_dim=self.input_dim,
+            hidden_dim=self.hidden_dim,
+            num_classes=self.num_classes,
+            learning_rate=self.learning_rate,
+            momentum=self.momentum,
+            seed=0,
+        )
+        twin.params = {name: value.copy() for name, value in self.params.items()}
+        twin.velocities = {name: value.copy() for name, value in self.velocities.items()}
+        return twin
+
     def predict(self, x: np.ndarray) -> np.ndarray:
         probs, _ = self.forward(x)
         return probs.argmax(axis=1)

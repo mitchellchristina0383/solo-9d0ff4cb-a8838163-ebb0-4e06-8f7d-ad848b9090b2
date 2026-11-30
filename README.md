@@ -17,7 +17,8 @@
 - 拓扑/超参全部走环境变量：`FT_INPUT_DIM`（默认 20）、`FT_HIDDEN_DIM`（16）、
   `FT_NUM_CLASSES`（2）、`FT_LEARNING_RATE`（0.05）、`FT_MOMENTUM`（0.9）、`FT_SEED`（42）、
   `FT_DATA_DIR`（默认 `/data`）、`FT_CHECKPOINT_NAME`（`checkpoint.npz`）、
-  `FT_MAX_JOB_HISTORY`（内存中保留的历史任务数，默认 1000，超限只淘汰已结束的旧任务）。
+  `FT_MAX_JOB_HISTORY`（内存中保留的历史任务数，默认 1000，超限只淘汰已结束的旧任务）、
+  `FT_FAIL_NEXT_SAVES`（默认 0，仅测试用：让下 N 次检查点写入失败，见 4.1）。
 
 ## 2. 冻结语义（核心规则）
 
@@ -59,6 +60,29 @@ update_feature = (开算时未冻结) 且 (提交时代际 == 开算时代际)
 - 重启时自动加载最后提交的状态，从该版本继续；`docker-compose.yml` 用命名卷
   `checkpoint-data` 挂到容器 `/data`，容器重建后检查点仍在。
 
+### 4.1 检查点目录暂时不可写时的语义（先落盘、后改内存）
+
+所有改变可持久化状态的操作（训练提交、冻结/解冻翻转、reset）统一遵循
+**write-before-mutate**：先在与线上状态隔离的候选副本上生成新状态并原子写入检查点，
+**写入成功后才替换内存中的权重、动量、版本、冻结标记/代际与最近一步记录**。
+因此当 `/data` 暂时只读或写入抛 `OSError` 时：
+
+- 训练步任务标记为 `failed` 并返回 **HTTP 500**（错误信封说明未生效），但
+  `/state`、`/weights`、`/momentum` 查询以及**进程重启后**读到的都仍是
+  **最后一次成功保存**的权重、动量、`weights_version` 与最近成功训练记录；
+- 失败的提交不会推进版本号，所以依据同一版本排队的下一步在写入恢复后**照常提交成功**，
+  不会被误判为 409 冲突（409 只留给真正基于过期版本的步骤）；
+- 冻结/解冻写入失败同样返回 500，`frozen` 与 `freeze_generation` 保持上次成功设置；
+  在途训练步提交时按**最近一次成功的切换记录**判定可更新的层；
+- 计算期间冻结/解冻请求仍被即时受理（重计算在锁外），只是在写入不可用时收到 500；
+- 还没有任何检查点时，服务沿用内置初始状态（版本 0、未冻结、零动量、无最近一步）；
+- 失败写入产生的临时文件会被清理，数据目录里只保留正式 `checkpoint.npz`。
+
+故障注入开关（仅用于测试/演示，生产不设置）：环境变量
+`FT_FAIL_NEXT_SAVES=N` 让进程的下 N 次检查点写入以 `OSError` 失败，N 次后自动恢复，
+等价于“目录只读 N 次后恢复可写”；`CheckpointStore.arm_failed_saves(n)` 提供进程内同款开关。
+`scripts/fault_drill.py` 用它做全链路黑盒演练。
+
 ## 5. HTTP 接口
 
 | 方法/路径 | 说明 |
@@ -73,6 +97,8 @@ update_feature = (开算时未冻结) 且 (提交时代际 == 开算时代际)
 | `POST /reset` | 恢复初始权重/零动量/版本 0（演示与测试用，有任务在途时返回 409） |
 
 输入校验：维度不符、标签越界、空批次、特征/标签数量不一致均返回 422 并带中文说明。
+检查点写入失败（如数据目录只读）：训练步返回 500 且任务 `failed`，冻结/解冻与 reset
+返回 500 并在 `detail` 中回显当前仍生效的状态；任何失败都不改变内存与磁盘上的已保存状态。
 交互式 Swagger 文档在 **`/docs`**，OpenAPI Schema 在 `/openapi.json`。
 
 ## 6. 启动方式
@@ -101,32 +127,40 @@ scripts/demo.sh                                   # 手工演示各场景
 FT_BASE_URL=http://127.0.0.1:8000 \
   FT_PERSIST_MARKER=/tmp/snap.json \
   python scripts/selftest.py                      # 27 项黑盒断言
+# 检查点目录不可写演练（服务以 FT_FAIL_NEXT_SAVES=4 启动，4 次失败后自动恢复）：
+FT_BASE_URL=http://127.0.0.1:8000 FT_FAIL_BUDGET=4 \
+  FT_PERSIST_MARKER=/tmp/fault-snap.json \
+  python scripts/fault_drill.py                   # 23 项写入失败黑盒断言
 # 重启进程后：
 FT_BASE_URL=http://127.0.0.1:8000 \
   FT_PERSIST_MARKER=/tmp/snap.json \
   python scripts/restart_check.py                 # 重启持久化比对
-pytest tests/ -q                                  # 7 项进程内单元测试
+pytest tests/ -q                                  # 15 项进程内单元测试
 ```
 
 ## 7. 目录结构
 
 ```
 app/
-  config.py    # 环境变量配置
-  model.py     # 两层分类器、前向/反向、动量 SGD、冻结更新路径
-  storage.py   # 原子 npz 检查点读写
-  state.py     # 线程安全状态机：任务队列、冻结代际、版本冲突、持久化
+  config.py    # 环境变量配置（含测试用故障注入开关 FT_FAIL_NEXT_SAVES）
+  model.py     # 两层分类器、前向/反向、动量 SGD、冻结更新路径、clone()
+  storage.py   # 原子 npz 检查点读写（save_arrays 全量快照、写入失败注入）
+  state.py     # 线程安全状态机：任务队列、冻结代际、版本冲突、先落盘后改内存
   main.py      # FastAPI 路由与 Pydantic 校验
-tests/         # pytest 单元测试（模型数学 + 状态机）
-scripts/       # 黑盒自测、重启比对、演示脚本
+tests/         # pytest 单元测试（模型数学 + 状态机 + 写入失败语义，15 项）
+scripts/       # 黑盒自测、写入失败演练、重启比对、演示脚本
 docker-compose.yml / Dockerfile / requirements.txt
 ```
 
 ## 8. 实测结果摘要（详见交付说明）
 
-- 单元测试 7/7 通过；黑盒 HTTP 自测 **27/27 通过**；重启持久化 4/4 通过。
-- 重点场景“一步训练中先冻结再解冻”：冻结接口 8 ms 内返回（该步计算 0.8 s），
+- 单元测试 **15/15 通过**（原 8 项 + 写入失败语义 7 项）；黑盒 HTTP 自测 **27/27 通过**；
+  写入失败故障演练 **23/23 通过**；重启持久化 4/4 通过；真实只读目录演练 8/8 通过、
+  恢复后续训与重启比对 8/8 通过。
+- 重点场景“一步训练中先冻结再解冻”：冻结接口毫秒级返回（该步计算 0.8 s），
   任务最终 `feature_updated=false`，`W1/b1` 权重与动量逐元素不变，`W2/b2` 正常更新；
   解冻后下一步 `feature_updated=true`，特征层动量在保留值上继续累积。
-- 并发：8 个同版本人工并发步 → 1 个提交、7 个 409，版本号连续为 1，检查点未被冲突步覆盖；
-  期间连续冻结/解冻往返最大 33.7 ms。
+- 并发：同版本并发步 → 1 个提交、其余 409，版本号连续，检查点未被冲突步覆盖；
+  写入失败的步骤不占版本号，恢复后同版本下一步可直接提交。
+- 写入失败：训练/冻结/reset 在目录只读时返回 500 且内存零改动，查询与重启均读到
+  最后一次成功保存的权重、动量、版本、冻结状态与最近成功训练记录。

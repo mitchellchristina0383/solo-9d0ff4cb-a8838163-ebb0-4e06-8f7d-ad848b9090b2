@@ -206,7 +206,26 @@ def get_momentum() -> dict:
 def freeze(request: FreezeRequest) -> dict:
     # The call only takes the state lock for a few assignments: even if a
     # training step is mid-compute, this returns immediately.
-    result = manager.set_frozen(request.frozen)
+    try:
+        result = manager.set_frozen(request.frozen)
+    except OSError as exc:
+        # Checkpoint write failed: the in-memory frozen flag/generation were
+        # never touched, so the service keeps the last successfully persisted
+        # freeze state.  In-flight steps therefore follow the last successful
+        # switch record when they commit.
+        current = manager.state_snapshot()
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": (
+                    f"冻结状态写入检查点失败，本次{'冻结' if request.frozen else '解冻'}未生效，"
+                    f"仍沿用上一次成功保存的冻结状态（frozen={current['frozen']}，"
+                    f"freeze_generation={current['freeze_generation']}）: {exc}"
+                ),
+                "frozen": current["frozen"],
+                "freeze_generation": current["freeze_generation"],
+            },
+        ) from exc
     result["message"] = (
         "特征层已冻结：后续训练步只更新分类层（W2/b2）"
         if request.frozen
@@ -226,4 +245,18 @@ def reset_model() -> dict:
         manager.reset()
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        current = manager.state_snapshot()
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": (
+                    "重置状态写入检查点失败，当前模型与检查点保持不变，"
+                    f"仍为 weights_version={current['weights_version']}、"
+                    f"frozen={current['frozen']}: {exc}"
+                ),
+                "weights_version": current["weights_version"],
+                "frozen": current["frozen"],
+            },
+        ) from exc
     return {"message": "模型已重置为初始权重，动量清零，版本归零，检查点已重写"}

@@ -137,17 +137,31 @@ class TrainingManager:
     def set_frozen(self, frozen: bool) -> Dict[str, Any]:
         with self._lock:
             transitioned = False
+            next_frozen = self._frozen
+            next_generation = self._freeze_generation
             if frozen and not self._frozen:
-                self._frozen = True
-                self._freeze_generation += 1
+                next_frozen = True
+                next_generation = self._freeze_generation + 1
                 transitioned = True
             elif not frozen and self._frozen:
-                self._frozen = False
+                next_frozen = False
                 transitioned = True
             if transitioned:
-                # Persist immediately so a restart preserves the frozen flag
-                # and the freeze generation even between training steps.
-                self._store.save(self.model, self._metadata())
+                # Persist FIRST.  The in-memory flag/generation only change
+                # after the checkpoint is durably written: if the data
+                # directory is unwritable this raises and the service keeps
+                # serving the last successfully persisted frozen state --
+                # including for in-flight steps, whose update decision reads
+                # these values at commit time.
+                metadata = {
+                    "weights_version": self._weights_version,
+                    "frozen": next_frozen,
+                    "freeze_generation": next_generation,
+                    "last_step": self._last_step,
+                }
+                self._store.save(self.model, metadata)
+                self._frozen = next_frozen
+                self._freeze_generation = next_generation
             return {
                 "frozen": self._frozen,
                 "freeze_generation": self._freeze_generation,
@@ -289,7 +303,13 @@ class TrainingManager:
                     job.finished_at = time.time()
                     self._in_flight = None
                     self._wakeup.notify_all()
-            except Exception as exc:  # persistence failure etc.
+            except OSError as exc:
+                # Checkpoint write failed.  _commit mutates nothing on this
+                # path, so weights, velocities, version and last_step still
+                # describe the last successful save -- in queries and after a
+                # restart alike -- and the job's base version stays usable.
+                self._fail_job(job, f"检查点写入失败，本次训练未生效，仍保留上一次成功保存的状态: {exc}")
+            except Exception as exc:  # pragma: no cover - defensive
                 self._fail_job(job, f"commit failed: {exc}")
             else:
                 with self._wakeup:
@@ -317,9 +337,17 @@ class TrainingManager:
                 not job.frozen_at_start
                 and self._freeze_generation == job.freeze_generation_at_start
             )
-            self.model.apply_gradients(gradients, update_feature=update_feature)
 
-            self._weights_version += 1
+            # Build the *candidate* next state on an isolated clone first.
+            # Nothing observable changes until the checkpoint has been
+            # durably written: if saving raises (e.g. the data directory is
+            # temporarily read-only), the live model, the weights version and
+            # last_step all stay exactly as of the last successful save, and
+            # other jobs queued on the same base version are not forced into a
+            # conflict against a version that never existed.
+            candidate = self.model.clone()
+            candidate.apply_gradients(gradients, update_feature=update_feature)
+            next_version = self._weights_version + 1
             step_info = {
                 "job_id": job.job_id,
                 "loss": loss,
@@ -328,21 +356,21 @@ class TrainingManager:
                 "freeze_observed_during_step": (
                     self._freeze_generation != job.freeze_generation_at_start
                 ),
-                "weights_version": self._weights_version,
+                "weights_version": next_version,
             }
-            self._last_step = step_info
-            # Checkpoint while still holding the lock so the on-disk state
-            # always matches the in-memory state.
-            self._store.save(self.model, self._metadata())
-            return step_info
+            metadata = {
+                "weights_version": next_version,
+                "frozen": self._frozen,
+                "freeze_generation": self._freeze_generation,
+                "last_step": step_info,
+            }
+            self._store.save_arrays(candidate.export_arrays(), metadata)
 
-    def _metadata(self) -> Dict[str, Any]:
-        return {
-            "weights_version": self._weights_version,
-            "frozen": self._frozen,
-            "freeze_generation": self._freeze_generation,
-            "last_step": self._last_step,
-        }
+            # Checkpoint durable -- now the in-memory state may catch up.
+            self.model = candidate
+            self._weights_version = next_version
+            self._last_step = step_info
+            return step_info
 
     def _fail_job(self, job: Job, message: str) -> None:
         with self._wakeup:
@@ -367,12 +395,20 @@ class TrainingManager:
                 momentum=self._settings.momentum,
                 seed=self._settings.seed,
             )
+            # Persist the initial state before swapping it in: a write failure
+            # leaves the running model and the existing checkpoint untouched.
+            metadata = {
+                "weights_version": 0,
+                "frozen": False,
+                "freeze_generation": 0,
+                "last_step": None,
+            }
+            self._store.save_arrays(fresh.export_arrays(), metadata)
             self.model = fresh
             self._frozen = False
             self._freeze_generation = 0
             self._weights_version = 0
             self._last_step = None
-            self._store.save(self.model, self._metadata())
             self._wakeup.notify_all()
 
     def shutdown(self) -> None:

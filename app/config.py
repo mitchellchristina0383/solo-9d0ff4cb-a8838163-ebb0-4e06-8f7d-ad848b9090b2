@@ -44,6 +44,7 @@ class Settings:
     data_dir: str
     checkpoint_name: str
     max_job_history: int
+    fail_next_saves: int = 0
 
     @property
     def checkpoint_path(self) -> str:
@@ -60,11 +61,15 @@ def load_settings() -> Settings:
     data_dir = os.environ.get("FT_DATA_DIR", "/data")
     checkpoint_name = os.environ.get("FT_CHECKPOINT_NAME", "checkpoint.npz")
     max_job_history = _int_env("FT_MAX_JOB_HISTORY", 1000)
+    # Test/demo fault-injection knob: next N checkpoint saves fail with OSError.
+    fail_next_saves = _int_env("FT_FAIL_NEXT_SAVES", 0)
 
     if min(input_dim, hidden_dim, num_classes) < 1:
         raise ValueError("FT_INPUT_DIM, FT_HIDDEN_DIM and FT_NUM_CLASSES must be >= 1")
     if max_job_history < 1:
         raise ValueError("FT_MAX_JOB_HISTORY must be >= 1")
+    if fail_next_saves < 0:
+        raise ValueError("FT_FAIL_NEXT_SAVES must be >= 0")
     if not 0.0 <= momentum < 1.0:
         raise ValueError("FT_MOMENTUM must satisfy 0.0 <= momentum < 1.0")
     if learning_rate <= 0.0:
@@ -79,4 +84,5 @@ def load_settings() -> Settings:
         data_dir=data_dir,
         checkpoint_name=checkpoint_name,
         max_job_history=max_job_history,
+        fail_next_saves=fail_next_saves,
     )
